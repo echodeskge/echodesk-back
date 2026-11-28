@@ -237,6 +237,10 @@ def send_notification_to_user(
 
     sent_count = 0
     for subscription in subscriptions:
+        # Reuse the user we already hold: send_push_notification reads
+        # subscription.user, which otherwise re-queries users_user once per
+        # subscription (Sentry N+1, ECHODESK-BACKEND-8T).
+        subscription.user = user
         if send_push_notification(subscription, title, body, data, icon, url, tag):
             sent_count += 1
 

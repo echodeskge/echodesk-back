@@ -45,6 +45,24 @@ class TestSendNotificationToUser(EchoDeskTenantTestCase):
 
     @patch('notifications.utils.get_vapid_keys', return_value=MOCK_VAPID)
     @patch('notifications.utils.webpush')
+    def test_user_is_not_refetched_per_subscription(self, mock_wp, mock_keys):
+        """Sentry ECHODESK-BACKEND-8T: one users_user SELECT per subscription."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        mock_wp.return_value = MagicMock(status_code=201)
+        for i in range(4):
+            self._make_subscription(endpoint_suffix=f'n1-{i}')
+
+        with CaptureQueriesContext(connection) as ctx:
+            count = send_notification_to_user(user=self.user, title='T', body='B')
+
+        self.assertEqual(count, 4)
+        user_selects = [q['sql'] for q in ctx.captured_queries
+                        if q['sql'].lstrip().upper().startswith('SELECT') and 'FROM "users_user"' in q['sql']]
+        self.assertEqual(user_selects, [])
+
+    @patch('notifications.utils.get_vapid_keys', return_value=MOCK_VAPID)
+    @patch('notifications.utils.webpush')
     def test_send_with_active_subscription_creates_sent_log(self, mock_wp, mock_keys):
         mock_wp.return_value = MagicMock(status_code=201)
         sub = self._make_subscription()
