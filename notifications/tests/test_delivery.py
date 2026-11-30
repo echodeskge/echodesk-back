@@ -45,6 +45,15 @@ class TestSendNotificationToUser(EchoDeskTenantTestCase):
 
     @patch('notifications.utils.get_vapid_keys', return_value=MOCK_VAPID)
     @patch('notifications.utils.webpush')
+    def test_push_request_has_a_network_timeout(self, mock_wp, mock_keys):
+        """Sentry ECHODESK-BACKEND-8E: a stalled push service ran into the task's 60 s limit."""
+        mock_wp.return_value = MagicMock(status_code=201)
+        self._make_subscription(endpoint_suffix='timeout')
+        send_notification_to_user(user=self.user, title='T', body='B')
+        self.assertEqual(mock_wp.call_args.kwargs['timeout'], 10)
+
+    @patch('notifications.utils.get_vapid_keys', return_value=MOCK_VAPID)
+    @patch('notifications.utils.webpush')
     def test_user_is_not_refetched_per_subscription(self, mock_wp, mock_keys):
         """Sentry ECHODESK-BACKEND-8T: one users_user SELECT per subscription."""
         from django.db import connection

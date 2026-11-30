@@ -40,6 +40,7 @@ def get_vapid_keys():
 
 # Seconds to wait before each retry of a push that failed to connect.
 TRANSIENT_RETRY_DELAYS = (1, 3)
+WEBPUSH_TIMEOUT_SECONDS = 10
 
 # 404 = subscription not found, 410 = unsubscribed/expired, 403 = endpoint
 # refuses our VAPID identity (key rotated or wrong project). All three are
@@ -139,7 +140,11 @@ def send_push_notification(
                     vapid_private_key=vapid_keys['private_key'],
                     vapid_claims={
                         "sub": vapid_keys['admin_email']
-                    }
+                    },
+                    # Without it a stalled push service holds the task until
+                    # its 60 s soft limit and the user's other devices get
+                    # nothing (Sentry ECHODESK-BACKEND-8E).
+                    timeout=WEBPUSH_TIMEOUT_SECONDS,
                 )
                 break
             except (requests.ConnectionError, requests.Timeout) as e:
