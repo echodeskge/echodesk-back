@@ -436,13 +436,111 @@ def _storage_safe_filename(filename: str) -> str:
     return f"{uuid.uuid4().hex[:8]}-{base}{'.' + ext if ext else ''}"
 
 
-def extract_attachments(email_message, connection) -> List[Dict[str, Any]]:
+# Object storage answers a burst of uploads with "SlowDown" or drops the
+# connection for a few seconds now and then (Sentry ECHODESK-BACKEND-8W..90).
+# An attachment that fails to upload used to be dropped from the message for
+# good, so transient failures are retried, and when storage stays down the
+# whole message is deferred to the next sync instead of being saved without
+# its files.
+ATTACHMENT_SAVE_RETRY_DELAYS = (1, 3, 6)
+ATTACHMENT_MAX_DEFERRALS = 6          # syncs (5 min apart) before giving up
+ATTACHMENT_DEFERRAL_TTL = 6 * 3600
+STORAGE_DOWN_TTL = 60
+_TRANSIENT_S3_CODES = {
+    'SlowDown', 'RequestTimeout', 'RequestTimeTooSkewed', 'InternalError',
+    'ServiceUnavailable', 'Throttling', 'ThrottlingException', 'TooManyRequests',
+    '429', '500', '502', '503', '504',
+}
+
+
+class AttachmentStorageUnavailable(Exception):
+    """Storage kept failing with a transient error; retry the message later."""
+
+
+def _is_transient_storage_error(exc) -> bool:
+    try:
+        from botocore.exceptions import BotoCoreError, ClientError
+    except ImportError:  # pragma: no cover - boto is a hard dependency
+        BotoCoreError = ClientError = ()
+    if isinstance(exc, ClientError):
+        error = (getattr(exc, 'response', None) or {}).get('Error', {})
+        status = (getattr(exc, 'response', None) or {}).get('ResponseMetadata', {}).get('HTTPStatusCode')
+        return str(error.get('Code')) in _TRANSIENT_S3_CODES or (isinstance(status, int) and status >= 500)
+    if isinstance(exc, BotoCoreError):
+        # Connection closed / reset, endpoint or read timeouts.
+        return True
+    return isinstance(exc, (ConnectionError, TimeoutError, socket.timeout))
+
+
+def _storage_down_key() -> str:
+    return 'email-attachment-storage-down'
+
+
+def _save_attachment_file(file_path: str, payload: bytes) -> str:
+    """``default_storage.save`` with a short retry on transient failures.
+
+    Raises ``AttachmentStorageUnavailable`` when every attempt failed
+    transiently. While storage is marked down (for a minute after such a
+    failure) only one attempt is made, so a large sync during an outage does
+    not sleep through its time limit.
+    """
+    from django.core.cache import cache
+    try:
+        storage_down = bool(cache.get(_storage_down_key()))
+    except Exception:
+        storage_down = False
+    delays = () if storage_down else ATTACHMENT_SAVE_RETRY_DELAYS
+    for attempt in range(len(delays) + 1):
+        try:
+            return default_storage.save(file_path, ContentFile(payload))
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception as e:
+            if not _is_transient_storage_error(e):
+                raise
+            if attempt == len(delays):
+                try:
+                    cache.set(_storage_down_key(), 1, STORAGE_DOWN_TTL)
+                except Exception:
+                    pass
+                raise AttachmentStorageUnavailable(str(e)) from e
+            logger.warning(
+                f"Attachment upload failed transiently (attempt {attempt + 1}/{len(delays) + 1}), retrying: {e}"
+            )
+            time.sleep(delays[attempt])
+
+
+def _attachment_deferral_key(connection, message_id: str) -> str:
+    from django.db import connection as db_connection
+    schema = getattr(db_connection, 'schema_name', '') or 'public'
+    digest = hashlib.sha256((message_id or '').encode('utf-8', 'replace')).hexdigest()[:24]
+    return f'email-attachment-deferral:{schema}:{connection.id}:{digest}'
+
+
+def _note_attachment_deferral(connection, message_id: str) -> int:
+    """Count one more deferral of this message; returns the new total."""
+    from django.core.cache import cache
+    key = _attachment_deferral_key(connection, message_id)
+    try:
+        count = (cache.get(key) or 0) + 1
+        cache.set(key, count, ATTACHMENT_DEFERRAL_TTL)
+        return count
+    except Exception:
+        # No cache, no counting: never defer forever.
+        return ATTACHMENT_MAX_DEFERRALS + 1
+
+
+def extract_attachments(email_message, connection, defer_on_storage_outage: bool = False) -> List[Dict[str, Any]]:
     """
     Extract and save attachments from email message.
 
     Args:
         email_message: email.message.Message object
         connection: EmailConnection model instance
+
+        defer_on_storage_outage: raise ``AttachmentStorageUnavailable`` when
+            storage keeps failing transiently, so the caller can retry the
+            whole message later. When False such an attachment is skipped.
 
     Returns:
         List of attachment dicts with filename, content_type, url, size
@@ -479,7 +577,7 @@ def extract_attachments(email_message, connection) -> List[Dict[str, Any]]:
                     f'email_attachments/{connection.id}/{timezone.now().strftime("%Y/%m/%d")}/'
                     f'{_storage_safe_filename(filename)}'
                 )
-                saved_path = default_storage.save(file_path, ContentFile(payload))
+                saved_path = _save_attachment_file(file_path, payload)
                 url = default_storage.url(saved_path)
 
                 attachments.append({
@@ -493,6 +591,11 @@ def extract_attachments(email_message, connection) -> List[Dict[str, Any]]:
             # the sync stops now instead of running into the hard limit, where
             # the worker is SIGKILLed with no chance to log or clean up.
             raise
+        except AttachmentStorageUnavailable as e:
+            if defer_on_storage_outage:
+                raise
+            logger.error(f"Failed to save attachment {filename}: {e}")
+            continue
         except Exception as e:
             logger.error(f"Failed to save attachment {filename}: {e}")
             continue
@@ -1381,7 +1484,8 @@ def _flag_changes(row: Dict[str, Any], flags: set, held: bool = False) -> Dict[s
 
 
 def _build_synced_message(connection, raw_email: bytes, message_id: str, db_folder_name: str,
-                          uid: str, uidvalidity: str, flags: set):
+                          uid: str, uidvalidity: str, flags: set,
+                          defer_on_storage_outage: bool = False):
     """EmailMessage (unsaved) for one RFC822 message fetched by sync."""
     from .models import EmailMessage
     from .email_mailbox import normalize_message_id
@@ -1405,7 +1509,9 @@ def _build_synced_message(connection, raw_email: bytes, message_id: str, db_fold
         timestamp = timezone.now()
 
     body_text, body_html = extract_body(email_message)
-    message_attachments = extract_attachments(email_message, connection)
+    message_attachments = extract_attachments(
+        email_message, connection, defer_on_storage_outage=defer_on_storage_outage,
+    )
 
     references = ' '.join((email_message.get('References', '') or '').split())
     in_reply_to = normalize_message_id(email_message.get('In-Reply-To', ''))
@@ -1631,11 +1737,26 @@ def _sync_folder(imap, connection, imap_folder_name: str, db_folder_name: str, m
             header = headers.get(entry['uid'])
             if header is None or not entry['body']:
                 continue
+            build_args = (
+                connection, entry['body'], header['message_id'], db_folder_name,
+                entry['uid'], uidvalidity, entry['flags'] or header['flags'],
+            )
             try:
-                messages_to_create.append(_build_synced_message(
-                    connection, entry['body'], header['message_id'], db_folder_name,
-                    entry['uid'], uidvalidity, entry['flags'] or header['flags'],
-                ))
+                try:
+                    messages_to_create.append(_build_synced_message(*build_args, defer_on_storage_outage=True))
+                except AttachmentStorageUnavailable as e:
+                    # Not created, so the UID is still "new" on the next sync
+                    # and its attachments get another chance.
+                    deferrals = _note_attachment_deferral(connection, header['message_id'])
+                    if deferrals <= ATTACHMENT_MAX_DEFERRALS:
+                        logger.warning(
+                            f"[EMAIL_SYNC] Storage unavailable, deferring UID {entry['uid']} in "
+                            f"'{db_folder_name}' to the next sync ({deferrals}/{ATTACHMENT_MAX_DEFERRALS}): {e}"
+                        )
+                        continue
+                    # Storage has been failing for this message for too long:
+                    # deliver the email now, without the files it cannot store.
+                    messages_to_create.append(_build_synced_message(*build_args))
             except SoftTimeLimitExceeded:
                 raise
             except Exception as e:
